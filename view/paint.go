@@ -17,10 +17,8 @@ func (ctrl *termCtrl) paintViewport(cv *ui.Canvas, rect geom.RectF) {
 		ctrl.lastScale = scale
 	}
 
-	ctrl.snapMu.Lock()
 	ctrl.eng.SnapshotInto(&ctrl.snap)
 	snap := &ctrl.snap
-	ctrl.snapMu.Unlock()
 
 	if snap.Rows <= 0 || snap.Cols <= 0 {
 		return

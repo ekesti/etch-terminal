@@ -28,6 +28,9 @@ func (im *termIME) clearMarked() {
 	}
 	im.marked = ""
 	im.sel = input.TextRange{}
+	if im.ctrl != nil {
+		im.ctrl.imeMarked.Store(false)
+	}
 }
 
 func utf16Len(s string) int {
@@ -90,6 +93,7 @@ func (im *termIME) SetMarkedText(_ *input.TextRange, text string, sel input.Text
 		return
 	}
 	im.marked = text
+	im.ctrl.imeMarked.Store(text != "")
 	n16 := utf16Len(text)
 	nr := input.NormalizeTextRange(sel)
 	if nr.Start > n16 {
@@ -99,6 +103,7 @@ func (im *termIME) SetMarkedText(_ *input.TextRange, text string, sel input.Text
 		nr.End = n16
 	}
 	im.sel = nr
+	im.ctrl.syncCursorState(false)
 	im.ctrl.requestGridRedraw()
 }
 

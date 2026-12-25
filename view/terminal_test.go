@@ -275,6 +275,12 @@ func TestTerminalTypingKeyEncodingOptionAsAltAndKeybinds(t *testing.T) {
 	tv.FocusTestID(t, "key-term")
 	tv.StepFrame(16 * time.Millisecond)
 
+	// Ctrl+Shift+C with empty selection must NOT leak SIGINT (\x03) into the PTY.
+	tv.PressKey(input.KeyC, input.ModCtrl, input.ModShift)
+	if leaked := string(mp.DrainInput()); leaked != "" {
+		t.Fatalf("Ctrl+Shift+C with empty selection leaked %q to PTY", leaked)
+	}
+
 	tv.TypeText("echo hi")
 	tv.PressKey(input.KeyEnter)
 	tv.PressKey(input.KeyUp)
@@ -893,4 +899,169 @@ func TestThemePalettesLimnAndQuoteShellPath(t *testing.T) {
 	if quoted == "/tmp/my file.txt" {
 		t.Fatalf("expected spaces to be quoted, got %q", quoted)
 	}
+}
+
+func TestTerminalConcurrentStreamingRefreshRace(t *testing.T) {
+	t.Parallel()
+
+	mp := pty.NewMockPTY()
+	var ctrl view.TerminalController
+	sess, err := pty.NewSession(mp, pty.SessionOptions{
+		ResizeDebounce: -1,
+		NotifyInterval: time.Millisecond,
+		OnOutput:       ctrl.Refresh,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		ui.Box(c).Fill().Body(func() {
+			view.SessionTerminal(c, sess, view.TerminalOpts{
+				TestID:     "race-term",
+				Controller: &ctrl,
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   720,
+		Height:  400,
+		Backend: uitest.BackendSoftware,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 80 {
+			mp.FeedOutputString(fmt.Sprintf("\x1b[32mline %04d\x1b[0m streaming output payload\r\n", i))
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	for range 30 {
+		tv.StepFrame(16 * time.Millisecond)
+		tv.MoveTo(140, 100)
+	}
+	<-done
+	tv.StepFrame(16 * time.Millisecond)
+	tv.AssertNoDevWarnings(t)
+}
+
+func TestTerminalRebindSessionResetsExitAndSyncsSize(t *testing.T) {
+	t.Parallel()
+
+	mp1 := pty.NewMockPTY()
+	var ctrl view.TerminalController
+	sess1, err := pty.NewSession(mp1, pty.SessionOptions{
+		ResizeDebounce: -1,
+		NotifyInterval: -1,
+		OnOutput:       ctrl.Refresh,
+	})
+	if err != nil {
+		t.Fatalf("NewSession 1: %v", err)
+	}
+	defer sess1.Close()
+
+	activeSess := ui.NewState(sess1)
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		s := activeSess.Get(c)
+		ui.Box(c).Fill().Body(func() {
+			view.SessionTerminal(c, s, view.TerminalOpts{
+				TestID:          "rebind-term",
+				Controller:      &ctrl,
+				DefaultOverlays: true,
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   1040,
+		Height:  620,
+		Backend: uitest.BackendSoftware,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+	wantCols, wantRows := ctrl.Cols(), ctrl.Rows()
+	if wantCols <= 80 || wantRows <= 24 {
+		t.Fatalf("expected viewport larger than 80x24, got %dx%d", wantCols, wantRows)
+	}
+
+	// Exit first session so exit banner appears.
+	mp1.Exit(1)
+	<-sess1.Done()
+	ctrl.Refresh()
+	tv.StepFrame(16 * time.Millisecond)
+	if _, exited := ctrl.ExitStatus(); !exited {
+		t.Fatal("expected first session to report exited")
+	}
+
+	// Rebind to a fresh session (simulating pane restart) without changing viewport bounds.
+	mp2 := pty.NewMockPTY()
+	sess2, err := pty.NewSession(mp2, pty.SessionOptions{
+		ResizeDebounce: -1,
+		NotifyInterval: -1,
+		OnOutput:       ctrl.Refresh,
+	})
+	if err != nil {
+		t.Fatalf("NewSession 2: %v", err)
+	}
+	defer sess2.Close()
+
+	activeSess.Set(sess2)
+	tv.StepFrame(16 * time.Millisecond)
+
+	if _, exited := ctrl.ExitStatus(); exited {
+		t.Fatal("expected rebinding to fresh session to clear exited state")
+	}
+	if gotCols, gotRows := ctrl.Cols(), ctrl.Rows(); gotCols != wantCols || gotRows != wantRows {
+		t.Fatalf("rebound session grid = %dx%d, want %dx%d", gotCols, gotRows, wantCols, wantRows)
+	}
+	resizes := mp2.Resizes()
+	if len(resizes) == 0 || resizes[len(resizes)-1].Cols != wantCols || resizes[len(resizes)-1].Rows != wantRows {
+		t.Fatalf("rebound MockPTY resizes = %+v, want %dx%d", resizes, wantCols, wantRows)
+	}
+	tv.AssertNoDevWarnings(t)
+}
+
+func TestTerminalNilEngineReusesFallbackOnRebuild(t *testing.T) {
+	t.Parallel()
+
+	rev := ui.NewState(0)
+	var ctrl view.TerminalController
+	tv, err := uitest.NewTestRoot(func(c *ui.Ctx) {
+		_ = rev.Get(c)
+		ui.Box(c).Fill().Body(func() {
+			view.Terminal(c, nil, view.TerminalOpts{
+				TestID:     "nil-eng-term",
+				Controller: &ctrl,
+			}).Fill()
+		})
+	}, uitest.TestRootOpts{
+		Width:   640,
+		Height:  320,
+		Backend: uitest.BackendNoop,
+	})
+	if err != nil {
+		t.Fatalf("NewTestRoot: %v", err)
+	}
+	defer tv.Close()
+
+	tv.StepFrame(16 * time.Millisecond)
+	ctrl.Resize(70, 20)
+	for i := 1; i <= 15; i++ {
+		rev.Set(i)
+		tv.StepFrame(16 * time.Millisecond)
+	}
+	if ctrl.Cols() != 70 || ctrl.Rows() != 20 {
+		t.Fatalf("expected fallback engine state preserved across rebuilds, got %dx%d", ctrl.Cols(), ctrl.Rows())
+	}
+	tv.AssertNoDevWarnings(t)
 }

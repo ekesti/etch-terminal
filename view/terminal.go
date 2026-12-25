@@ -4,6 +4,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ekesti.dev/etch-terminal/pty"
@@ -151,18 +152,21 @@ type TerminalOpts struct {
 }
 
 type cursorViewSnapshot struct {
-	col     int
-	viewRow int
-	visible bool
-	style   vt.CursorStyle
-	blink   bool
-	color   vt.Color
-	span    uint8
-	content string
-	reset   uint64
+	col       int
+	viewRow   int
+	visible   bool
+	imeMarked bool
+	style     vt.CursorStyle
+	blink     bool
+	color     vt.Color
+	span      uint8
+	content   string
+	reset     uint64
 }
 
 type callbackBridge struct {
+	eng           vt.Engine
+	sess          *pty.Session
 	onBell        func()
 	onTitle       func(string)
 	onCWD         func(string)
@@ -177,14 +181,16 @@ type callbackBridge struct {
 }
 
 type termCtrl struct {
-	eng   vt.Engine
-	sess  *pty.Session
-	opts  TerminalOpts
-	theme Theme
-	ts    *text.System
-	cache *terminalRenderCache
+	eng         vt.Engine
+	sess        *pty.Session
+	fallbackEng vt.Engine
+	opts        TerminalOpts
+	theme       Theme
+	ts          *text.System
+	cache       *terminalRenderCache
 
-	boundEng vt.Engine
+	boundEng  vt.Engine
+	boundSess *pty.Session
 
 	rootRef   ui.Ref
 	canvasRef ui.Ref
@@ -197,13 +203,15 @@ type termCtrl struct {
 	cbMu sync.RWMutex
 	cbs  callbackBridge
 
-	// Snapshot reused with zero allocations via eng.SnapshotInto(&ctrl.snap).
-	snapMu sync.Mutex
-	snap   vt.Snapshot
+	// UI-thread-only snapshot reused with zero allocations via eng.SnapshotInto(&ctrl.snap).
+	snap vt.Snapshot
 
+	// Dedicated cursor snapshot & state guarded by cursorMu (safe from background Refresh).
 	cursorMu      sync.Mutex
+	cursorSnap    vt.Snapshot
 	lastCursor    cursorViewSnapshot
 	blinkResetSeq uint64
+	imeMarked     atomic.Bool
 	lastFocused   bool
 	hasFocusState bool
 
@@ -257,6 +265,13 @@ type termCtrl struct {
 	access termAccess
 }
 
+func (ctrl *termCtrl) Dispose() {
+	if ctrl.fallbackEng != nil {
+		_ = ctrl.fallbackEng.Close()
+		ctrl.fallbackEng = nil
+	}
+}
+
 // SessionTerminal builds a Terminal widget bound to a live *pty.Session.
 func SessionTerminal(c *ui.Ctx, sess *pty.Session, opts ...TerminalOpts) ui.Node {
 	var o TerminalOpts
@@ -279,14 +294,18 @@ func Terminal(c *ui.Ctx, eng vt.Engine, opts ...TerminalOpts) ui.Node {
 	if len(opts) > 0 {
 		o = opts[0]
 	}
+
+	ctrl := ui.Use[termCtrl](c)
 	if eng == nil && o.Session != nil {
 		eng = o.Session.Engine()
 	}
 	if eng == nil {
-		eng = vt.New(vt.Options{})
+		if ctrl.fallbackEng == nil {
+			ctrl.fallbackEng = vt.New(vt.Options{})
+		}
+		eng = ctrl.fallbackEng
 	}
 
-	ctrl := ui.Use[termCtrl](c)
 	dark := c.Env().Dark
 	ctrl.init(eng, o, c.TextSystem(), dark)
 
@@ -400,9 +419,12 @@ func (ctrl *termCtrl) init(eng vt.Engine, o TerminalOpts, ts *text.System, dark 
 
 	ctrl.charW, ctrl.cellH = ctrl.cache.syncMetrics(ts, ctrl.theme.Font)
 
-	// Publish latest callbacks atomically for background PTY/VT notifications.
+	// Publish latest callbacks and engine/session handles atomically for background notifications.
+	rebound := ctrl.boundEng != eng || ctrl.boundSess != o.Session
 	ctrl.cbMu.Lock()
 	ctrl.cbs = callbackBridge{
+		eng:           eng,
+		sess:          o.Session,
 		onBell:        o.OnBell,
 		onTitle:       o.OnTitle,
 		onCWD:         o.OnCWD,
@@ -415,16 +437,32 @@ func (ctrl *termCtrl) init(eng vt.Engine, o TerminalOpts, ts *text.System, dark 
 		writeClip:     o.WriteClipboard,
 		noVisualBell:  o.NoVisualBell,
 	}
+	if rebound {
+		ctrl.exited = false
+		ctrl.exitStatus = pty.ExitStatus{}
+		ctrl.exitCallbackFired = false
+	}
 	ctrl.cbMu.Unlock()
 
-	if ctrl.boundEng != eng {
+	if rebound {
 		ctrl.boundEng = eng
+		ctrl.boundSess = o.Session
+		ctrl.exitBannerDismissed = false
+		ctrl.sel.Clear()
+		ctrl.hoverLinkActive = false
+		ctrl.hoverLinkMod = false
+		ctrl.hoverLink = vt.LinkSpan{}
+		ctrl.lastCols = 0
+		ctrl.lastRows = 0
 		ctrl.wireEngineCallbacks(eng)
 		eng.SetDefaultColors(
 			uiColorToVT(ctrl.theme.Foreground),
 			uiColorToVT(ctrl.theme.Background),
 			uiColorToVT(ctrl.theme.Cursor),
 		)
+		if ctrl.viewportW > 0 && ctrl.viewportH > 0 {
+			ctrl.syncViewportGridSize(true, true)
+		}
 	}
 
 	// Sync session exit status if already exited.
@@ -535,21 +573,22 @@ func (ctrl *termCtrl) refreshSnapshot() {
 	if ctrl.eng == nil {
 		return
 	}
-	ctrl.snapMu.Lock()
 	ctrl.eng.SnapshotInto(&ctrl.snap)
-	ctrl.snapMu.Unlock()
 }
 
 func (ctrl *termCtrl) checkSessionExit() bool {
-	if ctrl.sess == nil {
+	ctrl.cbMu.RLock()
+	sess := ctrl.cbs.sess
+	ctrl.cbMu.RUnlock()
+	if sess == nil {
 		return false
 	}
-	st, ok := ctrl.sess.ExitStatus()
+	st, ok := sess.ExitStatus()
 	if !ok {
 		return false
 	}
 	ctrl.cbMu.Lock()
-	if ctrl.exited {
+	if ctrl.cbs.sess != sess || ctrl.exited {
 		ctrl.cbMu.Unlock()
 		return false
 	}
@@ -576,7 +615,10 @@ func (ctrl *termCtrl) exitSnapshot() (pty.ExitStatus, bool) {
 }
 
 func (ctrl *termCtrl) notifyEngineChanged() {
-	if ctrl.eng == nil {
+	ctrl.cbMu.RLock()
+	eng := ctrl.cbs.eng
+	ctrl.cbMu.RUnlock()
+	if eng == nil {
 		return
 	}
 	if ctrl.checkSessionExit() {
@@ -605,17 +647,21 @@ func (ctrl *termCtrl) resetCursorBlink() {
 }
 
 func (ctrl *termCtrl) syncCursorState(forceReset bool) {
-	if ctrl.eng == nil {
+	ctrl.cbMu.RLock()
+	eng := ctrl.cbs.eng
+	ctrl.cbMu.RUnlock()
+	if eng == nil {
 		return
 	}
-	ctrl.snapMu.Lock()
-	ctrl.eng.SnapshotInto(&ctrl.snap)
-	col, viewRow, visible := ctrl.snap.VisibleCursor()
-	cur := ctrl.snap.Cursor
+
+	ctrl.cursorMu.Lock()
+	eng.SnapshotInto(&ctrl.cursorSnap)
+	col, viewRow, visible := ctrl.cursorSnap.VisibleCursor()
+	cur := ctrl.cursorSnap.Cursor
 	var cellSpan uint8 = 1
 	var cellContent string
 	if visible {
-		cell := ctrl.snap.CellAt(col, viewRow)
+		cell := ctrl.cursorSnap.CellAt(col, viewRow)
 		if cell.Width > 1 {
 			cellSpan = cell.Width
 		}
@@ -623,22 +669,21 @@ func (ctrl *termCtrl) syncCursorState(forceReset bool) {
 			cellContent = cell.Content
 		}
 	}
-	ctrl.snapMu.Unlock()
 
-	ctrl.cursorMu.Lock()
 	if forceReset {
 		ctrl.blinkResetSeq++
 	}
 	next := cursorViewSnapshot{
-		col:     col,
-		viewRow: viewRow,
-		visible: visible,
-		style:   cur.Style,
-		blink:   cur.Blink,
-		color:   cur.Color,
-		span:    cellSpan,
-		content: cellContent,
-		reset:   ctrl.blinkResetSeq,
+		col:       col,
+		viewRow:   viewRow,
+		visible:   visible,
+		imeMarked: ctrl.imeMarked.Load(),
+		style:     cur.Style,
+		blink:     cur.Blink,
+		color:     cur.Color,
+		span:      cellSpan,
+		content:   cellContent,
+		reset:     ctrl.blinkResetSeq,
 	}
 	changed := next != ctrl.lastCursor
 	if changed {
@@ -683,7 +728,6 @@ func (ctrl *termCtrl) renderCursorLayer(c *ui.Ctx, focused bool) {
 	if ctrl.eng == nil {
 		return
 	}
-	ctrl.snapMu.Lock()
 	ctrl.eng.SnapshotInto(&ctrl.snap)
 	col, viewRow, visible := ctrl.snap.VisibleCursor()
 	cur := ctrl.snap.Cursor
@@ -704,26 +748,27 @@ func (ctrl *termCtrl) renderCursorLayer(c *ui.Ctx, focused bool) {
 	if !cur.Color.IsDefault() {
 		cursorCol = vtColorToUI(cur.Color, cursorCol, &ctrl.theme.Palette, ctrl.snap.PaletteOverrides)
 	}
-	ctrl.snapMu.Unlock()
 
-	if !visible || ctrl.ime.hasMarked() {
-		return
-	}
-
+	marked := ctrl.imeMarked.Load()
 	ctrl.cursorMu.Lock()
 	resetSeq := ctrl.blinkResetSeq
 	ctrl.lastCursor = cursorViewSnapshot{
-		col:     col,
-		viewRow: viewRow,
-		visible: visible,
-		style:   cur.Style,
-		blink:   cur.Blink,
-		color:   cur.Color,
-		span:    cellSpan,
-		content: cellContent,
-		reset:   resetSeq,
+		col:       col,
+		viewRow:   viewRow,
+		visible:   visible,
+		imeMarked: marked,
+		style:     cur.Style,
+		blink:     cur.Blink,
+		color:     cur.Color,
+		span:      cellSpan,
+		content:   cellContent,
+		reset:     resetSeq,
 	}
 	ctrl.cursorMu.Unlock()
+
+	if !visible || marked {
+		return
+	}
 
 	ox, oy := ctrl.gridOrigin()
 	cx := ox + float32(col)*ctrl.charW
@@ -849,23 +894,30 @@ func (ctrl *termCtrl) handleLayout(w, h float32) {
 	}
 	ctrl.viewportW = w
 	ctrl.viewportH = h
+	ctrl.syncViewportGridSize(false, false)
+	ctrl.canvasRef.RequestDraw()
+}
 
+func (ctrl *termCtrl) syncViewportGridSize(force, duringBuild bool) {
 	pad := ctrl.padding()
-	availW := w - pad.Left - pad.Right
+	availW := ctrl.viewportW - pad.Left - pad.Right
 	if !ctrl.opts.HideScrollbar && ctrl.opts.RenderScrollbar == nil {
 		availW -= scrollbarWidth
 	}
-	availH := h - pad.Top - pad.Bottom
+	availH := ctrl.viewportH - pad.Top - pad.Bottom
 	if ctrl.charW <= 0 || ctrl.cellH <= 0 || availW <= 0 || availH <= 0 {
 		return
 	}
 	cols := max(int(availW/ctrl.charW), 2)
 	rows := max(int(availH/ctrl.cellH), 1)
-	ctrl.resizeGrid(cols, rows, false)
-	ctrl.canvasRef.RequestDraw()
+	ctrl.resizeGridInternal(cols, rows, force, duringBuild)
 }
 
 func (ctrl *termCtrl) resizeGrid(cols, rows int, force bool) {
+	ctrl.resizeGridInternal(cols, rows, force, false)
+}
+
+func (ctrl *termCtrl) resizeGridInternal(cols, rows int, force, duringBuild bool) {
 	if ctrl.eng == nil {
 		return
 	}
@@ -892,8 +944,10 @@ func (ctrl *termCtrl) resizeGrid(cols, rows int, force bool) {
 			ctrl.eng.SetCellPixelSize(pxW, pxH)
 		}
 	}
-	ctrl.syncCursorState(false)
-	ctrl.canvasRef.RequestDraw()
+	if !duringBuild {
+		ctrl.syncCursorState(false)
+		ctrl.canvasRef.RequestDraw()
+	}
 	if ctrl.opts.OnResize != nil {
 		ctrl.opts.OnResize(cols, rows)
 	}

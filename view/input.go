@@ -733,7 +733,8 @@ func (ctrl *termCtrl) dispatchDefaultKeybinds(ev *ui.InputEvent) bool {
 		if mods == input.ModSuper {
 			switch ev.Key {
 			case input.KeyC:
-				return ctrl.performAction(ActionCopy)
+				_ = ctrl.performAction(ActionCopy)
+				return true
 			case input.KeyV:
 				return ctrl.performAction(ActionPaste)
 			case input.KeyA:
@@ -774,7 +775,8 @@ func (ctrl *termCtrl) dispatchDefaultKeybinds(ev *ui.InputEvent) bool {
 		if mods == input.ModCtrl|input.ModShift {
 			switch ev.Key {
 			case input.KeyC:
-				return ctrl.performAction(ActionCopy)
+				_ = ctrl.performAction(ActionCopy)
+				return true
 			case input.KeyV:
 				return ctrl.performAction(ActionPaste)
 			case input.KeyF:
@@ -788,7 +790,8 @@ func (ctrl *termCtrl) dispatchDefaultKeybinds(ev *ui.InputEvent) bool {
 	if mods == input.ModCtrl|input.ModShift {
 		switch ev.Key {
 		case input.KeyC:
-			return ctrl.performAction(ActionCopy)
+			_ = ctrl.performAction(ActionCopy)
+			return true
 		case input.KeyV:
 			return ctrl.performAction(ActionPaste)
 		case input.KeyA:
