@@ -1,6 +1,9 @@
 package vt
 
-import "io"
+import (
+	"context"
+	"io"
+)
 
 // DefaultCols, DefaultRows, and DefaultScrollbackLines are used when Options
 // omits dimensions or scrollback capacity.
@@ -42,6 +45,7 @@ type Options struct {
 // implement this interface without modifying callers.
 type Engine interface {
 	io.ReadWriteCloser
+	ReadContext(ctx context.Context, p []byte) (int, error)
 
 	// Geometry & lifecycle
 	Resize(cols, rows int)

@@ -2,6 +2,7 @@ package vt
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image/color"
 	"io"
@@ -503,13 +504,32 @@ func (t *Terminal) syncPaletteOverridesLocked() {
 // Read returns emulator-generated responses (e.g. DSR cursor reports, DA1/DA2,
 // OSC 10/11/52 query replies) or input written via SendKey/SendMouse/SendText.
 func (t *Terminal) Read(p []byte) (int, error) {
+	return t.ReadContext(context.Background(), p)
+}
+
+// ReadContext behaves like Read but unblocks immediately with ctx.Err() if ctx
+// is canceled before any response bytes arrive.
+func (t *Terminal) ReadContext(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	stop := context.AfterFunc(ctx, func() {
+		t.respMu.Lock()
+		t.respCond.Broadcast()
+		t.respMu.Unlock()
+	})
+	defer stop()
+
 	t.respMu.Lock()
 	defer t.respMu.Unlock()
 
-	for len(t.respBuf) == 0 && !t.respClosed {
+	for len(t.respBuf) == 0 && !t.respClosed && ctx.Err() == nil {
 		t.respCond.Wait()
 	}
 	if len(t.respBuf) == 0 {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		return 0, io.EOF
 	}
 	n := copy(p, t.respBuf)
