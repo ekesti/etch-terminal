@@ -435,6 +435,13 @@ func (t *Terminal) markAllRowsDirtyLocked() {
 	}
 }
 
+func (t *Terminal) clearTouchedLocked() {
+	touched := t.emu.Touched()
+	for i := range touched {
+		touched[i] = nil
+	}
+}
+
 // Write processes VT/ANSI bytes produced by the attached program or PTY.
 func (t *Terminal) Write(p []byte) (int, error) {
 	if t.closed.Load() {
@@ -445,19 +452,24 @@ func (t *Terminal) Write(p []byte) (int, error) {
 	}
 
 	t.mu.Lock()
-	prevScrollback := t.emu.ScrollbackLen()
+	if t.closed.Load() {
+		t.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
 	prevOffset := t.emu.ScrollOffset()
 	prevAlt := t.emu.IsAltScreen()
 
 	t.gen++
 	n, err := t.emu.Write(p)
 
-	if t.emu.IsAltScreen() != prevAlt || t.emu.ScrollOffset() != prevOffset || (prevOffset > 0 && t.emu.ScrollbackLen() != prevScrollback) {
+	if prevOffset > 0 || t.emu.ScrollOffset() > 0 || t.emu.IsAltScreen() != prevAlt {
 		t.markAllRowsDirtyLocked()
+		t.clearTouchedLocked()
 	} else {
 		touched := t.emu.Touched()
 		if touched == nil || len(touched) < t.rows {
 			t.markAllRowsDirtyLocked()
+			t.clearTouchedLocked()
 		} else {
 			for y := 0; y < t.rows; y++ {
 				if touched[y] != nil {
@@ -570,7 +582,7 @@ func (t *Terminal) Resize(cols, rows int) {
 	}
 
 	t.mu.Lock()
-	if cols == t.cols && rows == t.rows {
+	if t.closed.Load() || (cols == t.cols && rows == t.rows) {
 		t.mu.Unlock()
 		return
 	}
@@ -596,7 +608,9 @@ func (t *Terminal) SetCellPixelSize(width, height int) {
 		return
 	}
 	t.mu.Lock()
-	t.emu.SetCellSize(width, height)
+	if !t.closed.Load() {
+		t.emu.SetCellSize(width, height)
+	}
 	t.mu.Unlock()
 }
 
@@ -614,6 +628,10 @@ func (t *Terminal) Reset() {
 		return
 	}
 	t.mu.Lock()
+	if t.closed.Load() {
+		t.mu.Unlock()
+		return
+	}
 	t.gen++
 	_, _ = t.emu.WriteString("\x1bc")
 	t.oscFg = DefaultColor()
@@ -626,6 +644,7 @@ func (t *Terminal) Reset() {
 	t.hasExitCode = false
 	t.hasCommandStart = false
 	t.markAllRowsDirtyLocked()
+	t.clearTouchedLocked()
 	events := t.takeEventsLocked()
 	t.mu.Unlock()
 
@@ -640,7 +659,7 @@ func (t *Terminal) ClearScreen() {
 		return
 	}
 	t.mu.Lock()
-	if t.emu.IsAltScreen() {
+	if t.closed.Load() || t.emu.IsAltScreen() {
 		t.mu.Unlock()
 		return
 	}
@@ -680,6 +699,7 @@ func (t *Terminal) ClearScreen() {
 		}
 	}
 	t.markAllRowsDirtyLocked()
+	t.clearTouchedLocked()
 	events := t.takeEventsLocked()
 	t.mu.Unlock()
 

@@ -515,11 +515,14 @@ func (s *Session) Close() error {
 	s.cancel()
 	ptErr := s.pt.Close()
 
+	// Wait for all background loops (readLoop, responseLoop, notifyLoop,
+	// waitLoop) to stop before closing the owned vt.Engine.
+	s.wg.Wait()
+
 	var engErr error
 	if s.ownsEngine {
 		engErr = s.eng.Close()
 	}
 
-	s.wg.Wait()
 	return errors.Join(ptErr, engErr)
 }

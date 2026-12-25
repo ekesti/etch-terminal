@@ -149,6 +149,107 @@ func TestDirtyRowAndSnapshotInto(t *testing.T) {
 	}
 }
 
+func TestSnapshotIntoScrolledInPlaceAndFullRing(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: Scrolled back by 1 row, in-place write edits live row 0 (visible at viewport row 1).
+	term := vt.New(vt.Options{Cols: 12, Rows: 4, ScrollbackLines: 10})
+	defer term.Close()
+
+	_, _ = term.Write([]byte("sb0\r\nOLD\r\nl1\r\nl2\r\nl3"))
+	term.SetScrollOffset(1)
+
+	var snap vt.Snapshot
+	term.SnapshotInto(&snap)
+	if got := rowString(&snap, 0); got != "sb0" {
+		t.Fatalf("scrolled viewport row 0 = %q, want sb0", got)
+	}
+	if got := rowString(&snap, 1); got != "OLD" {
+		t.Fatalf("scrolled viewport row 1 = %q, want OLD", got)
+	}
+
+	// In-place overwrite on live screen row 0 without scrolling.
+	_, _ = term.Write([]byte("\x1b[1;1HNEW"))
+	term.SnapshotInto(&snap)
+	if got := rowString(&snap, 1); got != "NEW" {
+		t.Errorf("scrolled viewport row 1 after in-place live edit = %q, want NEW", got)
+	}
+
+	// Case 2: Full scrollback ring (maxLines=3), ScrollOffset==3, ring rotates keeping len==offset==3.
+	ring := vt.New(vt.Options{Cols: 12, Rows: 3, ScrollbackLines: 3})
+	defer ring.Close()
+
+	for i := 1; i <= 6; i++ {
+		_, _ = fmt.Fprintf(ring, "L%d\r\n", i)
+	}
+	ring.SetScrollOffset(3)
+	var ringSnap vt.Snapshot
+	ring.SnapshotInto(&ringSnap)
+	beforeTop := rowString(&ringSnap, 0)
+	if beforeTop != "L2" {
+		t.Fatalf("full ring top = %q, want L2", beforeTop)
+	}
+
+	// Push 2 more lines so scrollback rotates while ScrollbackLen==3 and ScrollOffset==3 stay constant.
+	_, _ = ring.Write([]byte("L7\r\nL8\r\n"))
+	ring.SnapshotInto(&ringSnap)
+	if got := rowString(&ringSnap, 0); got != "L4" {
+		t.Errorf("full ring top after rotation = %q, want L4 (stale snapshot)", got)
+	}
+}
+
+func rowString(s *vt.Snapshot, y int) string {
+	row := s.Row(y)
+	var sb strings.Builder
+	for _, c := range row {
+		if c.Continuation {
+			continue
+		}
+		if c.Content == "" {
+			sb.WriteByte(' ')
+		} else {
+			sb.WriteString(c.Content)
+		}
+	}
+	return strings.TrimRight(sb.String(), " ")
+}
+
+func TestConcurrentWriteResetClearAndClose(t *testing.T) {
+	t.Parallel()
+
+	for range 20 {
+		term := vt.New(vt.Options{Cols: 20, Rows: 6})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_, _ = term.Write([]byte("hello\r\n"))
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				term.Reset()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				term.ClearScreen()
+				term.Resize(24, 8)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			_ = term.Close()
+		}()
+		wg.Wait()
+		_ = term.Close()
+	}
+}
+
 func TestCursorStyleVisibilityAndAltScreen(t *testing.T) {
 	t.Parallel()
 
