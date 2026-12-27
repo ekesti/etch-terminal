@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	charm.land/cvt v1.1.0
-	ekesti.dev/etch v1.0.0-alpha.6
+	ekesti.dev/etch v1.0.0-alpha.6.0.20261227075339-881a1287835c
 	ekesti.dev/limn v0.10.2
 	github.com/charmbracelet/ultraviolet v0.0.0-20261216112014-4a8c41abade1
 	github.com/charmbracelet/x/ansi v0.12.1
